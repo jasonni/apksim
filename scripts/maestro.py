@@ -27,6 +27,15 @@ EMPTY = b"\n" + bytes([len(EMPTY)]) + EMPTY
 # The runtime's exit line (Exits.java) once the user left the app: its last activity finished. Exit status 0 alone does
 # not say so: an app's own crash handler, or a restart of its process, can end in System.exit(0).
 LEFT = re.compile(rb"\[apksim\] exit 0: (the last activity, |no activity left)")
+# The runtime's line (restart.md) for an app that started its own activity and then ended its process. The worker runs
+# with --no-relaunch-on-exit, so the driver inside it ends too: this proxy starts the app again, as a device does.
+RESTART = re.compile(rb"\[apksim\] restart: .*not launched again \(--no-relaunch-on-exit\)")
+RESTARTS = 3  # within RESTART_WINDOW seconds: more is a loop, as in restart.md
+RESTART_WINDOW = 60
+# Calls that only read: one that finds the process gone in a restart is asked again of the new process. Any other call
+# (a tap, text, a swipe, a key) may or may not have been done, so it fails.
+RETRY = ("deviceInfo", "viewHierarchy", "isWindowUpdating", "screenshot")
+ENDING = 3  # seconds a call that lost the process waits for it to end
 
 
 async def adb(*args):
@@ -74,6 +83,8 @@ class Device(grpc.GenericRpcHandler if grpc else object):
         self.stopped = STOPPED
         # The worker's stderr: our end of its pipe, the start of the line it is on, and whether a line was LEFT.
         self.log, self.line, self.left = None, b"", False
+        # Whether the worker's end was a restart of the app's own process, and when each one was started again.
+        self.restarted, self.restarts = False, []
         # The run's first process, at the launcher activity before the flow launched anything, and still as it came up.
         self.untouched = False
 
@@ -90,6 +101,7 @@ class Device(grpc.GenericRpcHandler if grpc else object):
             return
         lines = (self.line + data).split(b"\n")
         self.left = self.left or any(LEFT.match(line) for line in lines)
+        self.restarted = self.restarted or any(RESTART.match(line) for line in lines)
         self.line = lines[-1][:200]
         try:
             sys.stderr.buffer.write(data)
@@ -110,6 +122,22 @@ class Device(grpc.GenericRpcHandler if grpc else object):
             left = self.proc.returncode == 0 and self.left
             await self.stop()
             self.stopped = None if left else STOPPED
+            if self.restarted and not left:
+                await self.relaunch()
+
+    async def relaunch(self):
+        """The app restarted its own process: a device starts it again, at its launcher activity and without the
+        flow's launch arguments, while the driver (here inside the worker) is still there for the CLI."""
+        now = asyncio.get_running_loop().time()
+        self.restarts = [t for t in self.restarts if now - t < RESTART_WINDOW]
+        if len(self.restarts) >= RESTARTS:
+            print(f"Maestro: the app restarted {RESTARTS} times within {RESTART_WINDOW} s, not starting it again", flush=True)
+            return  # a loop: the app stays stopped
+        self.restarts.append(now)
+        try:
+            await self.start(activity=True)
+        except Exception as e:
+            print(f"Maestro: the app restarted and did not start again: {e}", flush=True)
 
     async def start(self, line=None, activity=False):
         """A new process of the app, as a device starts a stopped one: with no activity, so that the first is the one that
@@ -131,7 +159,7 @@ class Device(grpc.GenericRpcHandler if grpc else object):
         permissions = ",".join(op + name for name, op in self.permissions.items())
         # A pipe of our own, not asyncio's: Process.wait() can wait for that one's end, which a child of the app may hold.
         self.log, stderr = os.pipe()
-        self.line, self.left = b"", False
+        self.line, self.left, self.restarted = b"", False, False
         os.set_blocking(self.log, False)
         asyncio.get_running_loop().add_reader(self.log, self.read_log)
         try:
@@ -256,21 +284,29 @@ class Device(grpc.GenericRpcHandler if grpc else object):
                 elif method == "launchApp":
                     # The driver starts the activity as the app would, which leaves it behind the home screen.
                     await self.shell("apksim resume")
+                asked = self.proc
                 try:
                     answer = await self.channel.unary_unary(details.method)(request, timeout=context.time_remaining())
                     if method == "deviceInfo":
                         self.size = answer
                     return answer
                 except grpc.aio.AioRpcError as e:
-                    if method in home and e.code() == grpc.StatusCode.UNAVAILABLE:
-                        # The process may be on its way out, a second or so after its last activity finished.
+                    if e.code() == grpc.StatusCode.UNAVAILABLE:
+                        # The process may be on its way out, a second or so after its last activity finished, or
+                        # because of what the call did (a restart, which reap starts again).
                         try:
-                            await asyncio.wait_for(self.proc.wait(), 3)
+                            await asyncio.wait_for(asked.wait(), ENDING)
                         except asyncio.TimeoutError:
                             pass
                         await self.reap()
-                        if not self.proc and self.stopped is None:
+                        if not self.proc and self.stopped is None and method in home:
                             return home[method]
+                        if self.proc and self.proc is not asked and method in RETRY:
+                            # A read, and the app is a new process: ask its driver, once.
+                            try:
+                                return await self.channel.unary_unary(details.method)(request, timeout=context.time_remaining())
+                            except grpc.aio.AioRpcError as again:
+                                await context.abort(again.code(), again.details())
                     await context.abort(e.code(), e.details())
         return grpc.unary_unary_rpc_method_handler(call)
 
@@ -301,6 +337,7 @@ class Device(grpc.GenericRpcHandler if grpc else object):
             if cmd in ("am force-stop " + self.package, "am kill " + self.package, "pm clear " + self.package):
                 await self.stop()
                 self.stopped = None
+                self.restarts = []
                 if cmd.startswith("pm clear"):
                     self.clear()
                     self.permissions.clear()
