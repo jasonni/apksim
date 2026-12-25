@@ -151,9 +151,9 @@ async def run(tmp):
     port = server.sockets[0].getsockname()[1]
     fds = len(os.listdir("/dev/fd")) + 2  # and one adb stream's two ends, which may be closing yet
     try:
-        await device.start(activity=True)
-        device.untouched = True
-        check(len(launches()) == 1 and "--no-activity" not in launches()[0], "the run's own start is at the launcher activity")
+        await device.start()
+        device.lazy = True
+        check(len(launches()) == 1 and "--no-activity" in launches()[0], "the run's own start has no activity until the flow needs one")
         await call("deviceInfo")
         first = device.proc.pid
         check(await shell(port, "am force-stop " + PKG) == ("", 0) and not device.proc, "stopApp ends the process")
@@ -221,21 +221,20 @@ async def run(tmp):
                   f"a call that finds the process ending as the app {how}: {said!r}")
         await device.stop()
         arguments = b"\n\x0f" + PKG.encode() + b"\x12\x0a\n\x03who\x12\x03you"
-        for request, before, again, how in (
-                (None, (), False, "launchApp without stopping the app, first in the flow, uses the run's own process"),
-                (arguments, ("viewHierarchy",), True, "with arguments, which that one did not get, a new one with no activity"),
-                (arguments, ("addMedia",), True, "also once the flow put a file on the device"),
-                (arguments, ("tap",), False, "but not once the flow did something in it"),
-                (arguments, ("launchApp",), False, "or launched it")):
-            await device.start(activity=True)
-            device.untouched = True
-            pid, count = device.proc.pid, len(launches())
-            for method in ("deviceInfo", *before):
+        for request, before, monkey, how in (
+                (None, (), False, "launchApp first in the flow uses the run's own process, which the driver's call gives its activity"),
+                (arguments, ("deviceInfo", "isWindowUpdating", "addMedia"), False, "with arguments too, after the calls the CLI makes before a flow"),
+                (arguments, ("viewHierarchy",), True, "but a call that needs a screen starts the launcher activity first (a flow with no launchApp)"),
+                (arguments, ("tap",), True, "and so does a tap")):
+            await device.start()
+            device.lazy = True
+            pid, count, ran = device.proc.pid, len(launches()), len(device.ran)
+            for method in before:
                 await call(method)
             said = await (call("launchApp", request) if request else call("launchApp"))
-            check(said == b"launchApp" and (device.proc.pid != pid) == again and len(launches()) == count + again
-                  and ("--no-activity" in launches()[-1]) == again, f"{how}: {said!r} {launches()[count:]}")
-            check(again or device.ran[-1:] == ("shell,v2,raw:apksim resume",), f"  and the app comes back from the home screen: {device.ran[-1:]}")
+            started = any("monkey" in r for r in device.ran[ran:])
+            check(said == b"launchApp" and device.proc.pid == pid and len(launches()) == count and started == monkey,
+                  f"{how}: {said!r} {launches()[count:]} {device.ran[ran:]}")
             await device.stop()
         passed = log.getvalue()
         check(passed.count(b"a line of the app's log\n") == 20000 and b"\n[apksim] exit 0: the last activity, a.Main, finished\n" in passed,

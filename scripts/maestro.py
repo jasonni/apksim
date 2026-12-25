@@ -43,13 +43,10 @@ async def adb(*args):
     return output.decode().strip()
 
 
-# The driver's calls that leave the app as it is (addMedia's file is on /sdcard, which a new process keeps).
-READS = ("deviceInfo", "viewHierarchy", "isWindowUpdating", "screenshot", "addMedia")
-
-
-def launch_request(package):
-    """A LaunchAppRequest without arguments."""
-    return b"\n" + bytes([len(package)]) + package.encode()
+# The calls the CLI makes before a flow's first command, which need no screen: the run's first process stays without an
+# activity through them (a device has no app on screen before launchApp, and an app that calls its backend as it starts
+# would use up a counted mock answer).
+IDLE = ("deviceInfo", "isWindowUpdating", "addMedia")
 
 
 class Answer(bytes):
@@ -74,8 +71,8 @@ class Device(grpc.GenericRpcHandler if grpc else object):
         self.stopped = STOPPED
         # The worker's stderr: our end of its pipe, the start of the line it is on, and whether a line was LEFT.
         self.log, self.line, self.left = None, b"", False
-        # The run's first process, at the launcher activity before the flow launched anything, and still as it came up.
-        self.untouched = False
+        # Whether the run's first process still has no activity: the flow's first launchApp or `am start` then starts it.
+        self.lazy = False
 
     def read_log(self):
         """Passes on what the worker wrote on stderr so far, and looks for LEFT at the start of a line."""
@@ -116,6 +113,7 @@ class Device(grpc.GenericRpcHandler if grpc else object):
         the driver's launchApp then starts or that `line`, an `am start`, does (issue 1240), with its intent. With
         `activity` it is at its launcher activity. Returns line's Answer."""
         self.stopped = STOPPED
+        self.lazy = False
         try:
             answer = await self._start(line, activity)
             if answer is not None and answer.status:
@@ -241,11 +239,10 @@ class Device(grpc.GenericRpcHandler if grpc else object):
             async with self.lock:
                 await self.reap()
                 method = details.method.rpartition("/")[2]
-                untouched, self.untouched = self.untouched, self.untouched and method in READS
-                # launchApp with stopApp: false, first in the flow. A device would start the app here, with the arguments;
-                # brought to the front, the launcher activity we started for the driver would not get them.
-                if untouched and method == "launchApp" and request != launch_request(self.package):
-                    await self.stop()
+                if self.lazy and self.proc and method not in IDLE:
+                    self.lazy = False
+                    if method != "launchApp":  # a flow with no launchApp: the app as its launcher starts it
+                        await self.shell(f"monkey -p {self.package} -c android.intent.category.LAUNCHER 1")
                 home = {"viewHierarchy": EMPTY, "deviceInfo": self.size, "isWindowUpdating": b""}
                 if not self.proc:
                     if self.stopped is None and method in home:
@@ -297,7 +294,7 @@ class Device(grpc.GenericRpcHandler if grpc else object):
         async with self.lock:
             await self.reap()
             if re.match(r"(am (?!instrument )|input |monkey )", cmd):
-                self.untouched = False
+                self.lazy = False  # the flow's own start (openLink is an `am start`): no launcher activity on top of it later
             if cmd in ("am force-stop " + self.package, "am kill " + self.package, "pm clear " + self.package):
                 await self.stop()
                 self.stopped = None
@@ -464,8 +461,8 @@ async def run(args):
         device.grpc_port = rpc.add_insecure_port(LOCAL + ":0")
         await rpc.start()
         try:
-            await device.start(activity=True)  # for a flow with no launchApp
-            device.untouched = True
+            await device.start()  # no activity until the flow's first command that needs the app
+            device.lazy = True
             async with await asyncio.start_server(lambda r, w: transport(device, r, w), LOCAL, 0) as server:
                 serial = "localhost:" + str(server.sockets[0].getsockname()[1])
                 await adb("connect", serial)
